@@ -25,6 +25,7 @@ struct AgyHudApp {
     poll_interval: Duration,
     last_poll: Option<Instant>,
     last_tooltip: String,
+    last_height: f32,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
     tray: Option<TrayController>,
@@ -54,6 +55,7 @@ impl AgyHudApp {
             poll_interval: Duration::from_secs(DEFAULT_POLL_SECS),
             last_poll: None,
             last_tooltip: String::new(),
+            last_height: 272.0,
             rx,
             tx,
             tray,
@@ -210,6 +212,16 @@ impl eframe::App for AgyHudApp {
             self.poll_interval.as_secs(),
         );
 
+        if actions.desired_height > 0.0 {
+            let target_h = actions.desired_height.clamp(120.0, 640.0);
+            if (target_h - self.last_height).abs() > 1.5 {
+                self.last_height = target_h;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    HUD_WIDTH, target_h,
+                )));
+            }
+        }
+
         if actions.refresh_now {
             self.trigger_refresh(ctx.clone());
         }
@@ -227,13 +239,15 @@ impl eframe::App for AgyHudApp {
     }
 }
 
+const HUD_WIDTH: f32 = 300.0;
+
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|a| a == "--demo");
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Antigravity Usage HUD")
-        .with_inner_size([292.0, 212.0])
-        .with_min_inner_size([240.0, 140.0])
+        .with_inner_size([HUD_WIDTH, 272.0])
+        .with_min_inner_size([240.0, 120.0])
         .with_always_on_top()
         .with_decorations(false)
         .with_transparent(true)

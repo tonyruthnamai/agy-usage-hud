@@ -30,6 +30,7 @@ pub struct UiActions {
     pub toggle_mode: bool,
     pub hide_hud: bool,
     pub quit: bool,
+    pub desired_height: f32,
 }
 
 impl Default for UiActions {
@@ -39,6 +40,7 @@ impl Default for UiActions {
             toggle_mode: false,
             hide_hud: false,
             quit: false,
+            desired_height: 0.0,
         }
     }
 }
@@ -213,6 +215,7 @@ pub fn render_hud(
                     .color(Color32::from_rgb(108, 116, 130)),
             );
         });
+        actions.desired_height = (ui.min_rect().height() + 26.0).ceil();
     });
 
     actions
