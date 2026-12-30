@@ -5,15 +5,16 @@ pub enum TrayAction {
     RefreshNow,
     ToggleDisplayMode,
     SetIntervalSecs(u64),
+    SignIn,
+    SignOut,
     Quit,
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
     use super::TrayAction;
-    use std::sync::mpsc::Sender;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
     pub struct TrayController {
         _tray: TrayIcon,
@@ -33,7 +34,9 @@ mod imp {
             let i300 = MenuItem::new("Every 5m", true, None);
             let _ = interval_menu.append_items(&[&i30, &i60, &i120, &i300]);
 
-            let quit = MenuItem::new("Quit", true, None);
+            let sign_in = MenuItem::new("Sign In…", true, None);
+            let sign_out = MenuItem::new("Sign Out", true, None);
+            let quit = MenuItem::new("Quit Antigravity Usage HUD", true, None);
 
             let menu = Menu::new();
             let _ = menu.append_items(&[
@@ -42,54 +45,37 @@ mod imp {
                 &mode,
                 &interval_menu,
                 &PredefinedMenuItem::separator(),
+                &sign_in,
+                &sign_out,
+                &PredefinedMenuItem::separator(),
                 &quit,
             ]);
 
             let icon = make_gauge_icon()?;
+            // Show the menu on left-click too so Quit and Sign Out are always one click away on Mac trackpads.
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip("Antigravity Usage HUD")
                 .with_icon(icon)
                 .with_icon_as_template(true)
-                .with_menu_on_left_click(false)
+                .with_menu_on_left_click(true)
                 .build()
                 .ok()?;
 
             let (tx, rx) = std::sync::mpsc::channel();
-            let toggle_id = toggle.id().0.clone();
-            let refresh_id = refresh.id().0.clone();
-            let mode_id = mode.id().0.clone();
-            let i30_id = i30.id().0.clone();
-            let i60_id = i60.id().0.clone();
-            let i120_id = i120.id().0.clone();
-            let i300_id = i300.id().0.clone();
-            let quit_id = quit.id().0.clone();
-
-            // Forward left-click on tray icon to toggle HUD visibility.
-            let click_tx: Sender<TrayAction> = tx.clone();
-            let click_ctx = repaint_ctx.clone();
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    let _ = click_tx.send(TrayAction::ToggleVisibility);
-                    click_ctx.request_repaint();
-                }
-            }));
-
             let ids = (
-                toggle_id,
-                refresh_id,
-                mode_id,
-                i30_id,
-                i60_id,
-                i120_id,
-                i300_id,
-                quit_id,
+                toggle.id().0.clone(),
+                refresh.id().0.clone(),
+                mode.id().0.clone(),
+                i30.id().0.clone(),
+                i60.id().0.clone(),
+                i120.id().0.clone(),
+                i300.id().0.clone(),
+                sign_in.id().0.clone(),
+                sign_out.id().0.clone(),
+                quit.id().0.clone(),
             );
+
             MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
                 let id = event.id.0.as_str();
                 let action = if id == ids.0 {
@@ -107,6 +93,10 @@ mod imp {
                 } else if id == ids.6 {
                     Some(TrayAction::SetIntervalSecs(300))
                 } else if id == ids.7 {
+                    Some(TrayAction::SignIn)
+                } else if id == ids.8 {
+                    Some(TrayAction::SignOut)
+                } else if id == ids.9 {
                     Some(TrayAction::Quit)
                 } else {
                     None
@@ -150,12 +140,10 @@ mod imp {
                 let dx = x as f32 - cx;
                 let dy = y as f32 - cy;
                 let dist = (dx * dx + dy * dy).sqrt();
-                let angle = dy.atan2(dx); // -PI..PI
+                let angle = dy.atan2(dx);
 
-                // Outer ring with small bottom-right notch for a modern quota-gauge look.
                 let in_ring = dist >= r_inner && dist <= r_outer;
                 let in_notch = angle > 0.7 && angle < 1.35;
-                // Center dot
                 let in_dot = dist <= 3.0;
 
                 if (in_ring && !in_notch) || in_dot {

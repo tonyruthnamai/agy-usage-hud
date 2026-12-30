@@ -25,24 +25,15 @@ impl DisplayMode {
     }
 }
 
+#[derive(Default)]
 pub struct UiActions {
     pub refresh_now: bool,
     pub toggle_mode: bool,
     pub hide_hud: bool,
+    pub sign_in: bool,
+    pub sign_out: bool,
     pub quit: bool,
     pub desired_height: f32,
-}
-
-impl Default for UiActions {
-    fn default() -> Self {
-        Self {
-            refresh_now: false,
-            toggle_mode: false,
-            hide_hud: false,
-            quit: false,
-            desired_height: 0.0,
-        }
-    }
 }
 
 // Palette tuned for macOS Sequoia dark translucent glass (properly premultiplied RGBA).
@@ -66,11 +57,14 @@ fn bar_color(remaining_fraction: f64) -> Color32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_hud(
     ctx: &egui::Context,
     snapshot: Option<&UsageSnapshot>,
     error: Option<&UsageError>,
     loading: bool,
+    auth_busy: bool,
+    signed_out: bool,
     mode: DisplayMode,
     poll_interval_secs: u64,
 ) -> UiActions {
@@ -83,32 +77,40 @@ pub fn render_hud(
         .inner_margin(Margin::same(12));
 
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        // Header row (draggable area)
-        let header_resp = ui
-            .horizontal(|ui| {
-                ui.label(
+        // Header row: right-side buttons are laid out independently so the drag region
+        // never overlaps or steals hover/clicks from them.
+        ui.horizontal(|ui| {
+            let title_resp = ui.add(
+                egui::Label::new(
                     RichText::new("Antigravity")
                         .font(FontId::proportional(13.0))
                         .strong()
                         .color(TEXT_PRIMARY),
-                );
-                if let Some(snap) = snapshot {
-                    if snap.source == "demo" {
-                        ui.label(
-                            RichText::new("DEMO")
-                                .font(FontId::monospace(9.5))
-                                .color(ACCENT_WARN),
-                        );
-                    }
-                }
+                )
+                .sense(Sense::drag()),
+            );
+            if title_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, "×", "Quit (Cmd+Q)").clicked() {
-                        actions.quit = true;
-                    }
-                    if icon_button(ui, "—", "Hide to menu bar").clicked() {
-                        actions.hide_hud = true;
-                    }
+            if let Some(snap) = snapshot {
+                if snap.source == "demo" {
+                    ui.label(
+                        RichText::new("DEMO")
+                            .font(FontId::monospace(9.5))
+                            .color(ACCENT_WARN),
+                    );
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, "×", "Quit Antigravity Usage HUD").clicked() {
+                    actions.quit = true;
+                }
+                if icon_button(ui, "—", "Hide to menu bar").clicked() {
+                    actions.hide_hud = true;
+                }
+                if !signed_out {
                     let refresh_label = if loading { "…" } else { "↻" };
                     if icon_button(ui, refresh_label, "Refresh now").clicked() {
                         actions.refresh_now = true;
@@ -130,25 +132,63 @@ pub fn render_hud(
                     {
                         actions.toggle_mode = true;
                     }
-                });
-            })
-            .response;
+                }
 
-        // Allow dragging the borderless window by its header.
-        let drag_resp = ui.interact(
-            header_resp.rect,
-            ui.id().with("hud_drag"),
-            Sense::drag(),
-        );
-        if drag_resp.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+                // Make the empty middle gap draggable too (strictly to the left of buttons).
+                let gap = ui.available_size();
+                if gap.x > 4.0 {
+                    let (_, drag_rect) = ui.allocate_space(Vec2::new(gap.x, 18.0));
+                    let drag = ui.interact(drag_rect, ui.id().with("header_gap_drag"), Sense::drag());
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                }
+            });
+        });
 
         ui.add_space(6.0);
 
         let now = unix_now();
 
-        if let Some(snap) = snapshot {
+        if signed_out {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Signed out")
+                        .font(FontId::proportional(13.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Credentials stay in the local agy CLI.\nThis app never stores or shares them.")
+                        .font(FontId::proportional(10.0))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+                let label = if auth_busy {
+                    "Opening browser…"
+                } else {
+                    "Sign In with agy"
+                };
+                let btn = ui.add_enabled(
+                    !auth_busy,
+                    egui::Button::new(
+                        RichText::new(label)
+                            .font(FontId::proportional(11.5))
+                            .strong()
+                            .color(Color32::from_rgb(16, 20, 26)),
+                    )
+                    .fill(ACCENT_GOOD)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(140.0, 26.0)),
+                );
+                if btn.clicked() {
+                    actions.sign_in = true;
+                }
+                ui.add_space(6.0);
+            });
+        } else if let Some(snap) = snapshot {
             for (idx, group) in snap.groups.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(8.0);
@@ -169,13 +209,17 @@ pub fn render_hud(
                     ui.add_space(4.0);
                 }
             }
-        } else if loading {
+        } else if loading || auth_busy {
             ui.vertical_centered(|ui| {
                 ui.add_space(16.0);
                 ui.label(
-                    RichText::new("Fetching quotas from agy…")
-                        .font(FontId::proportional(12.0))
-                        .color(TEXT_MUTED),
+                    RichText::new(if auth_busy {
+                        "Completing sign-in in browser…"
+                    } else {
+                        "Fetching quotas from agy…"
+                    })
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_MUTED),
                 );
                 ui.add_space(16.0);
             });
@@ -197,9 +241,11 @@ pub fn render_hud(
             }
         }
 
-        ui.add_space(2.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let status_txt = if loading {
+            let status_txt = if signed_out {
+                "local session cleared".to_string()
+            } else if loading {
                 "updating…".to_string()
             } else if let Some(snap) = snapshot {
                 let age_secs = (now - snap.fetched_at_unix).max(0);
@@ -216,7 +262,28 @@ pub fn render_hud(
                     .font(FontId::monospace(9.0))
                     .color(Color32::from_rgb(108, 116, 130)),
             );
+
+            if !signed_out {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Sign Out")
+                                    .font(FontId::proportional(9.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .min_size(Vec2::new(44.0, 14.0)),
+                        )
+                        .on_hover_text("Clear saved agy credentials and hide data")
+                        .clicked()
+                    {
+                        actions.sign_out = true;
+                    }
+                });
+            }
         });
+
         actions.desired_height = (ui.min_rect().height() + 26.0).ceil();
     });
 
@@ -257,7 +324,6 @@ fn render_bucket_row(ui: &mut Ui, bucket: &QuotaBucket, now_unix: i64, mode: Dis
         });
     });
 
-    // Sleek 5px rounded progress bar
     let desired = Vec2::new(ui.available_width(), 5.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
@@ -276,11 +342,11 @@ fn icon_button(ui: &mut Ui, label: &str, tooltip: &str) -> egui::Response {
     ui.add(
         egui::Button::new(
             RichText::new(label)
-                .font(FontId::proportional(12.0))
+                .font(FontId::proportional(12.5))
                 .color(TEXT_MUTED),
         )
         .fill(Color32::TRANSPARENT)
-        .min_size(Vec2::new(18.0, 18.0)),
+        .min_size(Vec2::new(22.0, 20.0)),
     )
     .on_hover_text(tooltip)
 }

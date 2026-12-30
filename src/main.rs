@@ -7,18 +7,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tray::{TrayAction, TrayController};
 use ui::{render_hud, DisplayMode};
-use usage::{fetch_usage, UsageError, UsageSnapshot};
+use usage::{fetch_usage, login_with_agy, logout_with_agy, UsageError, UsageSnapshot};
 
 const DEFAULT_POLL_SECS: u64 = 60;
+const HUD_WIDTH: f32 = 300.0;
 
 enum WorkerMsg {
-    Result(Result<UsageSnapshot, UsageError>),
+    UsageResult(Result<UsageSnapshot, UsageError>),
+    LoginResult(Result<(), UsageError>),
+    LogoutResult(Result<(), UsageError>),
 }
 
 struct AgyHudApp {
     snapshot: Option<UsageSnapshot>,
     error: Option<UsageError>,
     loading: bool,
+    auth_busy: bool,
+    signed_out: bool,
     mode: DisplayMode,
     visible: bool,
     demo_mode: bool,
@@ -49,6 +54,8 @@ impl AgyHudApp {
             },
             error: None,
             loading: false,
+            auth_busy: false,
+            signed_out: false,
             mode: DisplayMode::Remaining,
             visible: true,
             demo_mode,
@@ -71,7 +78,7 @@ impl AgyHudApp {
     }
 
     fn trigger_refresh(&mut self, ctx: egui::Context) {
-        if self.loading || self.demo_mode {
+        if self.loading || self.auth_busy || self.signed_out || self.demo_mode {
             return;
         }
         self.loading = true;
@@ -79,15 +86,60 @@ impl AgyHudApp {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = fetch_usage();
-            let _ = tx.send(WorkerMsg::Result(res));
+            let _ = tx.send(WorkerMsg::UsageResult(res));
             ctx.request_repaint();
         });
     }
 
-    fn update_tray_tooltip(&mut self) {
-        let Some(tray) = &self.tray else {
+    fn trigger_sign_in(&mut self, ctx: egui::Context) {
+        if self.auth_busy || self.demo_mode {
             return;
-        };
+        }
+        self.auth_busy = true;
+        self.error = None;
+        self.set_visible(&ctx, true);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = login_with_agy();
+            let _ = tx.send(WorkerMsg::LoginResult(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_sign_out(&mut self, ctx: egui::Context) {
+        if self.auth_busy {
+            return;
+        }
+        // Immediately wipe in-memory usage data and tooltip so nothing lingers on screen.
+        self.snapshot = None;
+        self.error = None;
+        self.signed_out = true;
+        self.loading = false;
+        self.set_tooltip("Antigravity Usage HUD (signed out)");
+
+        if self.demo_mode {
+            return;
+        }
+
+        self.auth_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = logout_with_agy();
+            let _ = tx.send(WorkerMsg::LogoutResult(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn set_tooltip(&mut self, text: &str) {
+        if let Some(tray) = &self.tray {
+            if text != self.last_tooltip {
+                tray.update_tooltip(text);
+                self.last_tooltip = text.to_string();
+            }
+        }
+    }
+
+    fn update_tray_tooltip(&mut self) {
         if let Some(snap) = &self.snapshot {
             let parts: Vec<String> = snap
                 .groups
@@ -101,11 +153,7 @@ impl AgyHudApp {
                     format!("{} ({})", g.name, b_str.join(" · "))
                 })
                 .collect();
-            let next = parts.join(" | ");
-            if next != self.last_tooltip {
-                tray.update_tooltip(&next);
-                self.last_tooltip = next;
-            }
+            self.set_tooltip(&parts.join(" | "));
         }
     }
 
@@ -135,6 +183,12 @@ impl AgyHudApp {
                 TrayAction::SetIntervalSecs(secs) => {
                     self.poll_interval = Duration::from_secs(secs);
                 }
+                TrayAction::SignIn => {
+                    self.trigger_sign_in(ctx.clone());
+                }
+                TrayAction::SignOut => {
+                    self.trigger_sign_out(ctx.clone());
+                }
                 TrayAction::Quit => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -148,7 +202,11 @@ impl AgyHudApp {
             .map(|t| self.poll_interval.saturating_sub(t.elapsed()))
             .unwrap_or(self.poll_interval);
 
-        if !self.visible || self.loading {
+        if self.signed_out {
+            return Duration::from_secs(60);
+        }
+
+        if !self.visible || self.loading || self.auth_busy {
             return until_poll.max(Duration::from_secs(1));
         }
 
@@ -174,21 +232,46 @@ impl eframe::App for AgyHudApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray_actions(ctx);
 
-        while let Ok(WorkerMsg::Result(res)) = self.rx.try_recv() {
-            self.loading = false;
-            match res {
-                Ok(snap) => {
-                    self.snapshot = Some(snap);
-                    self.error = None;
-                    self.update_tray_tooltip();
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::UsageResult(res) => {
+                    self.loading = false;
+                    if !self.signed_out {
+                        match res {
+                            Ok(snap) => {
+                                self.snapshot = Some(snap);
+                                self.error = None;
+                                self.update_tray_tooltip();
+                            }
+                            Err(err) => {
+                                self.error = Some(err);
+                            }
+                        }
+                    }
                 }
-                Err(err) => {
-                    self.error = Some(err);
+                WorkerMsg::LoginResult(res) => {
+                    self.auth_busy = false;
+                    match res {
+                        Ok(()) => {
+                            self.signed_out = false;
+                            self.error = None;
+                            self.trigger_refresh(ctx.clone());
+                        }
+                        Err(err) => {
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                WorkerMsg::LogoutResult(res) => {
+                    self.auth_busy = false;
+                    if let Err(err) = res {
+                        self.error = Some(err);
+                    }
                 }
             }
         }
 
-        if !self.demo_mode && !self.loading {
+        if !self.demo_mode && !self.loading && !self.auth_busy && !self.signed_out {
             let due = self
                 .last_poll
                 .map(|t| t.elapsed() >= self.poll_interval)
@@ -208,6 +291,8 @@ impl eframe::App for AgyHudApp {
             self.snapshot.as_ref(),
             self.error.as_ref(),
             self.loading,
+            self.auth_busy,
+            self.signed_out,
             self.mode,
             self.poll_interval.as_secs(),
         );
@@ -231,6 +316,12 @@ impl eframe::App for AgyHudApp {
         if actions.hide_hud {
             self.set_visible(ctx, false);
         }
+        if actions.sign_in {
+            self.trigger_sign_in(ctx.clone());
+        }
+        if actions.sign_out {
+            self.trigger_sign_out(ctx.clone());
+        }
         if actions.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -238,8 +329,6 @@ impl eframe::App for AgyHudApp {
         ctx.request_repaint_after(self.next_repaint_delay());
     }
 }
-
-const HUD_WIDTH: f32 = 300.0;
 
 fn main() -> eframe::Result<()> {
     let demo_mode = std::env::args().any(|a| a == "--demo");

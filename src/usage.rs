@@ -348,6 +348,26 @@ fn looks_like_unknown_subcommand(err: &UsageError) -> bool {
         || text.contains("unexpected argument")
 }
 
+const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Run the official `agy login` flow (opens browser OAuth directly; app never sees credentials).
+pub fn login_with_agy() -> Result<(), UsageError> {
+    let agy_path = find_agy_binary().ok_or_else(|| UsageError {
+        message: "agy CLI not found".to_string(),
+        detail: Some("Install Antigravity CLI or set AGY_BIN".to_string()),
+    })?;
+    run_command(&agy_path, &["login"], AUTH_TIMEOUT).map(|_| ())
+}
+
+/// Run the official `agy logout` command to clear saved credentials from the system keyring.
+pub fn logout_with_agy() -> Result<(), UsageError> {
+    let agy_path = find_agy_binary().ok_or_else(|| UsageError {
+        message: "agy CLI not found".to_string(),
+        detail: Some("Install Antigravity CLI or set AGY_BIN".to_string()),
+    })?;
+    run_command(&agy_path, &["logout"], COMMAND_TIMEOUT).map(|_| ())
+}
+
 /// Execute `agy usage --json` (falling back to `agy -p /usage --output-format json`
 /// only when the installed `agy` CLI is too old to support the `usage` subcommand).
 pub fn fetch_usage() -> Result<UsageSnapshot, UsageError> {
