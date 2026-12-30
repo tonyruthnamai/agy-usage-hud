@@ -45,12 +45,13 @@ impl Default for UiActions {
     }
 }
 
-// Palette tuned for macOS Sequoia dark translucent glass.
-const BG_FILL: Color32 = Color32::from_rgba_premultiplied(18, 20, 26, 232);
-const BORDER_STROKE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 28);
+// Palette tuned for macOS Sequoia dark translucent glass (properly premultiplied RGBA).
+const BG_FILL: Color32 = Color32::from_rgba_premultiplied(16, 18, 24, 232);
+const BORDER_STROKE: Color32 = Color32::from_rgba_premultiplied(32, 32, 32, 32);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 245, 250);
 const TEXT_MUTED: Color32 = Color32::from_rgb(150, 158, 172);
-const TRACK_BG: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 22);
+const TRACK_BG: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 28);
+const PILL_BG: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
 const ACCENT_GOOD: Color32 = Color32::from_rgb(80, 210, 145);
 const ACCENT_WARN: Color32 = Color32::from_rgb(245, 185, 70);
 const ACCENT_CRIT: Color32 = Color32::from_rgb(242, 95, 92);
@@ -117,9 +118,10 @@ pub fn render_hud(
                             egui::Button::new(
                                 RichText::new(mode.badge())
                                     .font(FontId::monospace(9.5))
-                                    .color(TEXT_MUTED),
+                                    .color(TEXT_PRIMARY),
                             )
-                            .fill(Color32::from_rgba_premultiplied(255, 255, 255, 14))
+                            .fill(PILL_BG)
+                            .stroke(Stroke::new(1.0_f32, BORDER_STROKE))
                             .corner_radius(CornerRadius::same(5))
                             .min_size(Vec2::new(36.0, 18.0)),
                         )
