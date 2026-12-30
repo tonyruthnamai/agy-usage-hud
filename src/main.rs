@@ -146,12 +146,8 @@ impl AgyHudApp {
             .map(|t| self.poll_interval.saturating_sub(t.elapsed()))
             .unwrap_or(self.poll_interval);
 
-        if !self.visible {
+        if !self.visible || self.loading {
             return until_poll.max(Duration::from_secs(1));
-        }
-
-        if self.loading {
-            return Duration::from_millis(500);
         }
 
         let countdown_delay = self
@@ -198,6 +194,11 @@ impl eframe::App for AgyHudApp {
             if due {
                 self.trigger_refresh(ctx.clone());
             }
+        }
+
+        if !self.visible {
+            ctx.request_repaint_after(self.next_repaint_delay());
+            return;
         }
 
         let actions = render_hud(

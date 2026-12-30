@@ -1,9 +1,13 @@
 use serde::Deserialize;
 use std::env;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 static CACHED_AGY_BIN: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
@@ -205,7 +209,8 @@ pub fn parse_rfc3339_unix(s: &str) -> Option<i64> {
     let sec = parse_digits(&b[17..19])? as i64;
 
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month(year, month)
         || hour > 23
         || min > 59
         || sec > 60
@@ -229,6 +234,9 @@ pub fn parse_rfc3339_unix(s: &str) -> Option<i64> {
         let sign = if b[i] == b'+' { 1_i64 } else { -1_i64 };
         let tz_h = parse_digits(&b[i + 1..i + 3])? as i64;
         let tz_m = parse_digits(&b[i + 4..i + 6])? as i64;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
         sign * (tz_h * 3_600 + tz_m * 60)
     } else {
         return None;
@@ -236,6 +244,19 @@ pub fn parse_rfc3339_unix(s: &str) -> Option<i64> {
 
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3_600 + min * 60 + sec - offset_secs)
+}
+
+#[inline]
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
 }
 
 #[inline]
@@ -319,33 +340,32 @@ fn probe_agy_binary() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Execute `agy usage --json` (falling back to `agy -p /usage --output-format json`).
+fn looks_like_unknown_subcommand(err: &UsageError) -> bool {
+    let text = err.detail.as_deref().unwrap_or("").to_ascii_lowercase();
+    text.contains("unknown")
+        || text.contains("unrecognized")
+        || text.contains("invalid subcommand")
+        || text.contains("unexpected argument")
+}
+
+/// Execute `agy usage --json` (falling back to `agy -p /usage --output-format json`
+/// only when the installed `agy` CLI is too old to support the `usage` subcommand).
 pub fn fetch_usage() -> Result<UsageSnapshot, UsageError> {
     let agy_path = find_agy_binary().ok_or_else(|| UsageError {
         message: "agy CLI not found".to_string(),
         detail: Some("Install Antigravity CLI or set AGY_BIN".to_string()),
     })?;
 
-    match run_command(&agy_path, &["usage", "--json"]) {
-        Ok(stdout) => match parse_usage_json(&stdout, unix_now()) {
-            Ok(snap) => Ok(snap),
-            Err(parse_err) => {
-                if let Ok(fallback_out) =
-                    run_command(&agy_path, &["-p", "/usage", "--output-format", "json"])
-                {
-                    if let Ok(snap) = parse_usage_json(&fallback_out, unix_now()) {
-                        return Ok(snap);
-                    }
-                }
-                Err(parse_err)
-            }
-        },
+    match run_command(&agy_path, &["usage", "--json"], COMMAND_TIMEOUT) {
+        Ok(stdout) => parse_usage_json(&stdout, unix_now()),
         Err(first_err) => {
-            if let Ok(fallback_out) =
-                run_command(&agy_path, &["-p", "/usage", "--output-format", "json"])
-            {
-                if let Ok(snap) = parse_usage_json(&fallback_out, unix_now()) {
-                    return Ok(snap);
+            if looks_like_unknown_subcommand(&first_err) {
+                if let Ok(fallback_out) = run_command(
+                    &agy_path,
+                    &["-p", "/usage", "--output-format", "json"],
+                    COMMAND_TIMEOUT,
+                ) {
+                    return parse_usage_json(&fallback_out, unix_now());
                 }
             }
             Err(first_err)
@@ -353,21 +373,62 @@ pub fn fetch_usage() -> Result<UsageSnapshot, UsageError> {
     }
 }
 
-fn run_command(bin: &PathBuf, args: &[&str]) -> Result<String, UsageError> {
-    let output = Command::new(bin).args(args).output().map_err(|e| UsageError {
-        message: "Failed to run agy".to_string(),
-        detail: Some(e.to_string()),
-    })?;
+fn run_command(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, UsageError> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| UsageError {
+            message: "Failed to run agy".to_string(),
+            detail: Some(e.to_string()),
+        })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(UsageError {
+                        message: "agy usage timed out".to_string(),
+                        detail: Some(format!("Exceeded {}s limit", timeout.as_secs())),
+                    });
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(UsageError {
+                    message: "Failed waiting on agy".to_string(),
+                    detail: Some(e.to_string()),
+                });
+            }
+        }
+    };
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout_buf);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr_buf);
+    }
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
+        let stdout = String::from_utf8_lossy(&stdout_buf);
         let detail = if !stderr.trim().is_empty() {
             Some(truncate(stderr.trim(), 160))
         } else if !stdout.trim().is_empty() {
             Some(truncate(stdout.trim(), 160))
         } else {
-            output.status.code().map(|c| format!("exit code {c}"))
+            status.code().map(|c| format!("exit code {c}"))
         };
         return Err(UsageError {
             message: "agy usage returned an error".to_string(),
@@ -375,7 +436,7 @@ fn run_command(bin: &PathBuf, args: &[&str]) -> Result<String, UsageError> {
         });
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_buf).into_owned())
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -659,5 +720,28 @@ mod tests {
         let json = r#"{ "status": "ERROR" }"#;
         let err = parse_usage_json(json, unix_now()).unwrap_err();
         assert!(err.message.contains("ERROR"));
+    }
+
+    #[test]
+    fn rejects_invalid_dates_and_offsets() {
+        assert_eq!(parse_rfc3339_unix("2026-02-31T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix("2026-02-29T00:00:00Z"), None);
+        assert!(parse_rfc3339_unix("2024-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_rfc3339_unix("2026-12-30T16:00:00+24:00"), None);
+        assert_eq!(parse_rfc3339_unix("2026-12-30T16:00:00+02:60"), None);
+    }
+
+    #[test]
+    fn gates_fallback_on_unknown_subcommand() {
+        let old_cli = UsageError {
+            message: "agy usage returned an error".into(),
+            detail: Some("error: unrecognized subcommand 'usage'".into()),
+        };
+        let auth_err = UsageError {
+            message: "agy usage returned an error".into(),
+            detail: Some("not signed in".into()),
+        };
+        assert!(looks_like_unknown_subcommand(&old_cli));
+        assert!(!looks_like_unknown_subcommand(&auth_err));
     }
 }
