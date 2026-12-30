@@ -1,0 +1,23 @@
+[package]
+name = "agy-usage-hud"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight floating HUD & menu bar widget for Antigravity CLI quotas (Gemini + Claude/GPT 5-hour & weekly limits)"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = "0.19"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

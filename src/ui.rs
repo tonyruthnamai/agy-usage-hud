@@ -1,0 +1,284 @@
+use crate::usage::{QuotaBucket, UsageError, UsageSnapshot};
+use chrono::Utc;
+use egui::{
+    Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    Remaining,
+    Used,
+}
+
+impl DisplayMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            DisplayMode::Remaining => DisplayMode::Used,
+            DisplayMode::Used => DisplayMode::Remaining,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            DisplayMode::Remaining => "LEFT",
+            DisplayMode::Used => "USED",
+        }
+    }
+}
+
+pub struct UiActions {
+    pub refresh_now: bool,
+    pub toggle_mode: bool,
+    pub hide_hud: bool,
+    pub quit: bool,
+}
+
+impl Default for UiActions {
+    fn default() -> Self {
+        Self {
+            refresh_now: false,
+            toggle_mode: false,
+            hide_hud: false,
+            quit: false,
+        }
+    }
+}
+
+// Palette tuned for macOS Sequoia dark translucent glass.
+const BG_FILL: Color32 = Color32::from_rgba_premultiplied(18, 20, 26, 232);
+const BORDER_STROKE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 28);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 245, 250);
+const TEXT_MUTED: Color32 = Color32::from_rgb(150, 158, 172);
+const TRACK_BG: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 22);
+const ACCENT_GOOD: Color32 = Color32::from_rgb(80, 210, 145);
+const ACCENT_WARN: Color32 = Color32::from_rgb(245, 185, 70);
+const ACCENT_CRIT: Color32 = Color32::from_rgb(242, 95, 92);
+
+fn bar_color(remaining_fraction: f64) -> Color32 {
+    if remaining_fraction > 0.40 {
+        ACCENT_GOOD
+    } else if remaining_fraction > 0.15 {
+        ACCENT_WARN
+    } else {
+        ACCENT_CRIT
+    }
+}
+
+pub fn render_hud(
+    ctx: &egui::Context,
+    snapshot: Option<&UsageSnapshot>,
+    error: Option<&UsageError>,
+    loading: bool,
+    mode: DisplayMode,
+    poll_interval_secs: u64,
+) -> UiActions {
+    let mut actions = UiActions::default();
+
+    let frame = egui::Frame::NONE
+        .fill(BG_FILL)
+        .stroke(Stroke::new(1.0_f32, BORDER_STROKE))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(12));
+
+    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        // Header row (draggable area)
+        let header_resp = ui
+            .horizontal(|ui| {
+                ui.label(
+                    RichText::new("Antigravity")
+                        .font(FontId::proportional(13.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                if let Some(snap) = snapshot {
+                    if snap.source == "demo" {
+                        ui.label(
+                            RichText::new("DEMO")
+                                .font(FontId::monospace(9.5))
+                                .color(ACCENT_WARN),
+                        );
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, "×", "Quit (Cmd+Q)").clicked() {
+                        actions.quit = true;
+                    }
+                    if icon_button(ui, "—", "Hide to menu bar").clicked() {
+                        actions.hide_hud = true;
+                    }
+                    let refresh_label = if loading { "…" } else { "↻" };
+                    if icon_button(ui, refresh_label, "Refresh now").clicked() {
+                        actions.refresh_now = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(mode.badge())
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .fill(Color32::from_rgba_premultiplied(255, 255, 255, 14))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(36.0, 18.0)),
+                        )
+                        .on_hover_text("Toggle Remaining / Used")
+                        .clicked()
+                    {
+                        actions.toggle_mode = true;
+                    }
+                });
+            })
+            .response;
+
+        // Allow dragging the borderless window by its header.
+        let drag_resp = ui.interact(
+            header_resp.rect,
+            ui.id().with("hud_drag"),
+            Sense::drag(),
+        );
+        if drag_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        ui.add_space(6.0);
+
+        let now = Utc::now();
+
+        if let Some(snap) = snapshot {
+            for (idx, group) in snap.groups.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
+
+                ui.label(
+                    RichText::new(&group.name)
+                        .font(FontId::proportional(11.5))
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(3.0);
+
+                for bucket in &group.buckets {
+                    render_bucket_row(ui, bucket, now, mode);
+                    ui.add_space(4.0);
+                }
+            }
+        } else if loading {
+            ui.vertical_centered(|ui| {
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new("Fetching quotas from agy…")
+                        .font(FontId::proportional(12.0))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(16.0);
+            });
+        }
+
+        if let Some(err) = error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(&err.message)
+                    .font(FontId::proportional(11.0))
+                    .color(ACCENT_CRIT),
+            );
+            if let Some(detail) = &err.detail {
+                ui.label(
+                    RichText::new(detail)
+                        .font(FontId::proportional(10.0))
+                        .color(TEXT_MUTED),
+                );
+            }
+        }
+
+        ui.add_space(2.0);
+        // Subtle footer line
+        ui.horizontal(|ui| {
+            let status_txt = if loading {
+                "updating…".to_string()
+            } else if let Some(snap) = snapshot {
+                let age_secs = (now - snap.fetched_at).num_seconds().max(0);
+                format!("updated {}s ago · {}s poll", age_secs, poll_interval_secs)
+            } else {
+                format!("{}s poll", poll_interval_secs)
+            };
+            ui.label(
+                RichText::new(status_txt)
+                    .font(FontId::monospace(9.0))
+                    .color(Color32::from_rgb(108, 116, 130)),
+            );
+        });
+    });
+
+    actions
+}
+
+fn render_bucket_row(
+    ui: &mut Ui,
+    bucket: &QuotaBucket,
+    now: chrono::DateTime<Utc>,
+    mode: DisplayMode,
+) {
+    let pct = match mode {
+        DisplayMode::Remaining => bucket.remaining_percent(),
+        DisplayMode::Used => bucket.used_percent(),
+    };
+    let bar_fill_frac = match mode {
+        DisplayMode::Remaining => bucket.remaining_fraction.clamp(0.0, 1.0) as f32,
+        DisplayMode::Used => (1.0 - bucket.remaining_fraction.clamp(0.0, 1.0)) as f32,
+    };
+    let color = bar_color(bucket.remaining_fraction);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(bucket.window.label())
+                .font(FontId::monospace(10.5))
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+
+        ui.label(
+            RichText::new(format!("{pct:>5.1}%"))
+                .font(FontId::monospace(10.5))
+                .color(color),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("↻ {}", bucket.countdown_text(now)))
+                    .font(FontId::monospace(9.5))
+                    .color(TEXT_MUTED),
+            );
+        });
+    });
+
+    // Sleek 5px rounded progress bar
+    let desired = Vec2::new(ui.available_width(), 5.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), TRACK_BG);
+
+    if bar_fill_frac > 0.0 {
+        let filled = Rect::from_min_size(
+            rect.min,
+            Vec2::new((rect.width() * bar_fill_frac).max(3.0), rect.height()),
+        );
+        painter.rect_filled(filled, CornerRadius::same(3), color);
+    }
+}
+
+fn icon_button(ui: &mut Ui, label: &str, tooltip: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::proportional(12.0))
+                .color(TEXT_MUTED),
+        )
+        .fill(Color32::TRANSPARENT)
+        .min_size(Vec2::new(18.0, 18.0)),
+    )
+    .on_hover_text(tooltip)
+}

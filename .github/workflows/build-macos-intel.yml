@@ -1,0 +1,70 @@
+name: Build macOS Intel (.app)
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-x86_64:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-x86_64-cargo-${{ hashFiles('Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-x86_64-cargo-
+
+      - name: Run unit tests (host arch)
+        run: cargo test
+
+      - name: Build release binary for Intel macOS (x86_64-apple-darwin)
+        run: cargo build --release --target x86_64-apple-darwin
+
+      - name: Package AgyUsageHUD.app
+        run: |
+          mkdir -p "dist/AgyUsageHUD.app/Contents/MacOS"
+          cp target/x86_64-apple-darwin/release/agy-usage-hud "dist/AgyUsageHUD.app/Contents/MacOS/agy-usage-hud"
+          chmod +x "dist/AgyUsageHUD.app/Contents/MacOS/agy-usage-hud"
+          cp assets/Info.plist "dist/AgyUsageHUD.app/Contents/Info.plist"
+          # Ad-hoc sign so macOS Sequoia accepts the bundle structure cleanly.
+          codesign --force --deep --sign - "dist/AgyUsageHUD.app"
+          (cd dist && ditto -c -k --keepParent AgyUsageHUD.app AgyUsageHUD-macos-x86_64.zip)
+          ls -lh dist/AgyUsageHUD-macos-x86_64.zip
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgyUsageHUD-macos-x86_64
+          path: dist/AgyUsageHUD-macos-x86_64.zip
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: "Antigravity Usage HUD (${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest Intel macOS build' }})"
+          make_latest: "true"
+          files: dist/AgyUsageHUD-macos-x86_64.zip
+          generate_release_notes: true
