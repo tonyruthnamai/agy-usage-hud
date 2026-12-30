@@ -1,5 +1,4 @@
-use crate::usage::{QuotaBucket, UsageError, UsageSnapshot};
-use chrono::Utc;
+use crate::usage::{unix_now, QuotaBucket, UsageError, UsageSnapshot};
 use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
@@ -143,7 +142,7 @@ pub fn render_hud(
 
         ui.add_space(6.0);
 
-        let now = Utc::now();
+        let now = unix_now();
 
         if let Some(snap) = snapshot {
             for (idx, group) in snap.groups.iter().enumerate() {
@@ -195,13 +194,16 @@ pub fn render_hud(
         }
 
         ui.add_space(2.0);
-        // Subtle footer line
         ui.horizontal(|ui| {
             let status_txt = if loading {
                 "updating…".to_string()
             } else if let Some(snap) = snapshot {
-                let age_secs = (now - snap.fetched_at).num_seconds().max(0);
-                format!("updated {}s ago · {}s poll", age_secs, poll_interval_secs)
+                let age_secs = (now - snap.fetched_at_unix).max(0);
+                if age_secs < 60 {
+                    format!("updated just now · {}s poll", poll_interval_secs)
+                } else {
+                    format!("updated {}m ago · {}s poll", age_secs / 60, poll_interval_secs)
+                }
             } else {
                 format!("{}s poll", poll_interval_secs)
             };
@@ -216,12 +218,7 @@ pub fn render_hud(
     actions
 }
 
-fn render_bucket_row(
-    ui: &mut Ui,
-    bucket: &QuotaBucket,
-    now: chrono::DateTime<Utc>,
-    mode: DisplayMode,
-) {
+fn render_bucket_row(ui: &mut Ui, bucket: &QuotaBucket, now_unix: i64, mode: DisplayMode) {
     let pct = match mode {
         DisplayMode::Remaining => bucket.remaining_percent(),
         DisplayMode::Used => bucket.used_percent(),
@@ -248,7 +245,7 @@ fn render_bucket_row(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("↻ {}", bucket.countdown_text(now)))
+                RichText::new(format!("↻ {}", bucket.countdown_text(now_unix)))
                     .font(FontId::monospace(9.5))
                     .color(TEXT_MUTED),
             );

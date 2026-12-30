@@ -1,8 +1,19 @@
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static CACHED_AGY_BIN: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+#[inline]
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuotaWindow {
@@ -12,6 +23,7 @@ pub enum QuotaWindow {
 }
 
 impl QuotaWindow {
+    #[inline]
     pub fn label(&self) -> &str {
         match self {
             QuotaWindow::FiveHour => "5h",
@@ -20,6 +32,7 @@ impl QuotaWindow {
         }
     }
 
+    #[inline]
     fn sort_key(&self) -> u8 {
         match self {
             QuotaWindow::FiveHour => 0,
@@ -36,27 +49,46 @@ pub struct QuotaBucket {
     pub window: QuotaWindow,
     /// Fraction remaining in `[0.0, 1.0]`.
     pub remaining_fraction: f64,
-    pub reset_time: Option<DateTime<Utc>>,
+    /// Reset timestamp as UTC Unix seconds.
+    pub reset_unix: Option<i64>,
 }
 
 impl QuotaBucket {
+    #[inline]
     pub fn remaining_percent(&self) -> f64 {
-        (self.remaining_fraction.clamp(0.0, 1.0) * 100.0 * 10.0).round() / 10.0
+        (self.remaining_fraction.clamp(0.0, 1.0) * 1000.0).round() / 10.0
     }
 
+    #[inline]
     pub fn used_percent(&self) -> f64 {
-        ((1.0 - self.remaining_fraction.clamp(0.0, 1.0)) * 100.0 * 10.0).round() / 10.0
+        ((1.0 - self.remaining_fraction.clamp(0.0, 1.0)) * 1000.0).round() / 10.0
     }
 
-    pub fn countdown_text(&self, now: DateTime<Utc>) -> String {
-        let Some(reset) = self.reset_time else {
+    pub fn countdown_text(&self, now_unix: i64) -> String {
+        let Some(reset) = self.reset_unix else {
             return "—".to_string();
         };
-        let secs = (reset - now).num_seconds();
+        let secs = reset - now_unix;
         if secs <= 0 {
             return "resetting…".to_string();
         }
         format_duration(secs)
+    }
+
+    /// Returns how many seconds until this bucket's displayed countdown text changes.
+    #[inline]
+    pub fn next_change_secs(&self, now_unix: i64) -> Option<u64> {
+        let secs = self.reset_unix? - now_unix;
+        if secs <= 0 {
+            Some(5)
+        } else if secs < 3_600 {
+            // Shows seconds (`Xm XXs` or `Xs`), update every 1s.
+            Some(1)
+        } else {
+            // Shows hours/minutes (`Xh XXm` or `Xd Xh`), align to next minute boundary.
+            let rem = (secs % 60) as u64;
+            Some(if rem == 0 { 60 } else { rem })
+        }
     }
 }
 
@@ -69,13 +101,13 @@ pub struct ModelGroup {
 #[derive(Debug, Clone)]
 pub struct UsageSnapshot {
     pub groups: Vec<ModelGroup>,
-    pub fetched_at: DateTime<Utc>,
-    pub source: String,
+    pub fetched_at_unix: i64,
+    pub source: &'static str,
 }
 
 impl UsageSnapshot {
     pub fn demo() -> Self {
-        let now = Utc::now();
+        let now = unix_now();
         Self {
             groups: vec![
                 ModelGroup {
@@ -85,13 +117,13 @@ impl UsageSnapshot {
                             id: "gemini-5h".to_string(),
                             window: QuotaWindow::FiveHour,
                             remaining_fraction: 0.68,
-                            reset_time: Some(now + chrono::Duration::minutes(142)),
+                            reset_unix: Some(now + 142 * 60),
                         },
                         QuotaBucket {
                             id: "gemini-weekly".to_string(),
                             window: QuotaWindow::Weekly,
                             remaining_fraction: 0.44,
-                            reset_time: Some(now + chrono::Duration::hours(86)),
+                            reset_unix: Some(now + 86 * 3_600),
                         },
                     ],
                 },
@@ -102,20 +134,31 @@ impl UsageSnapshot {
                             id: "claude-5h".to_string(),
                             window: QuotaWindow::FiveHour,
                             remaining_fraction: 0.92,
-                            reset_time: Some(now + chrono::Duration::minutes(275)),
+                            reset_unix: Some(now + 275 * 60),
                         },
                         QuotaBucket {
                             id: "claude-weekly".to_string(),
                             window: QuotaWindow::Weekly,
                             remaining_fraction: 0.19,
-                            reset_time: Some(now + chrono::Duration::hours(41)),
+                            reset_unix: Some(now + 41 * 3_600),
                         },
                     ],
                 },
             ],
-            fetched_at: now,
-            source: "demo".to_string(),
+            fetched_at_unix: now,
+            source: "demo",
         }
+    }
+
+    /// Optimal seconds until the next UI repaint is needed for any countdown label.
+    pub fn next_repaint_secs(&self, now_unix: i64) -> u64 {
+        self.groups
+            .iter()
+            .flat_map(|g| g.buckets.iter())
+            .filter_map(|b| b.next_change_secs(now_unix))
+            .min()
+            .unwrap_or(60)
+            .clamp(1, 60)
     }
 }
 
@@ -143,8 +186,104 @@ pub fn format_duration(total_secs: i64) -> String {
     }
 }
 
-/// Discover `agy` even when launched from Finder on macOS with a minimal PATH.
+/// Zero-dependency RFC 3339 UTC/offset timestamp parser returning Unix seconds.
+/// Supports `YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`.
+pub fn parse_rfc3339_unix(s: &str) -> Option<i64> {
+    let b = s.trim().as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+
+    let year = parse_digits(&b[0..4])? as i64;
+    let month = parse_digits(&b[5..7])? as i64;
+    let day = parse_digits(&b[8..10])? as i64;
+    let hour = parse_digits(&b[11..13])? as i64;
+    let min = parse_digits(&b[14..16])? as i64;
+    let sec = parse_digits(&b[17..19])? as i64;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+
+    // Skip optional fractional seconds.
+    let mut i = 19;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+
+    // Parse timezone offset (`Z` or `+HH:MM` / `-HH:MM`).
+    let offset_secs: i64 = if i < b.len() && (b[i] == b'Z' || b[i] == b'z') {
+        0
+    } else if i + 6 <= b.len() && (b[i] == b'+' || b[i] == b'-') && b[i + 3] == b':' {
+        let sign = if b[i] == b'+' { 1_i64 } else { -1_i64 };
+        let tz_h = parse_digits(&b[i + 1..i + 3])? as i64;
+        let tz_m = parse_digits(&b[i + 4..i + 6])? as i64;
+        sign * (tz_h * 3_600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec - offset_secs)
+}
+
+#[inline]
+fn parse_digits(bytes: &[u8]) -> Option<u32> {
+    let mut val = 0u32;
+    for &c in bytes {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (c - b'0') as u32;
+    }
+    Some(val)
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01.
+#[inline]
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Discover `agy` even when launched from Finder on macOS with a minimal PATH,
+/// caching the resolved path to avoid repeated `stat()` syscalls.
 pub fn find_agy_binary() -> Option<PathBuf> {
+    let cell = CACHED_AGY_BIN.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(ref cached) = *guard {
+            if cached.is_file() {
+                return Some(cached.clone());
+            }
+        }
+    }
+
+    let found = probe_agy_binary();
+    if let Some(ref p) = found {
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some(p.clone());
+        }
+    }
+    found
+}
+
+fn probe_agy_binary() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("AGY_BIN") {
         let p = PathBuf::from(explicit);
         if p.is_file() {
@@ -174,14 +313,10 @@ pub fn find_agy_binary() -> Option<PathBuf> {
         extra_dirs.push(h.join(".cargo/bin"));
     }
 
-    for dir in extra_dirs {
-        let candidate = dir.join("agy");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    None
+    extra_dirs
+        .into_iter()
+        .map(|d| d.join("agy"))
+        .find(|p| p.is_file())
 }
 
 /// Execute `agy usage --json` (falling back to `agy -p /usage --output-format json`).
@@ -191,28 +326,25 @@ pub fn fetch_usage() -> Result<UsageSnapshot, UsageError> {
         detail: Some("Install Antigravity CLI or set AGY_BIN".to_string()),
     })?;
 
-    // Primary command (agy >= 1.5.22)
-    let first = run_command(&agy_path, &["usage", "--json"]);
-    match first {
-        Ok(stdout) => match parse_usage_json(&stdout, Utc::now()) {
-            Ok(snap) => return Ok(snap),
+    match run_command(&agy_path, &["usage", "--json"]) {
+        Ok(stdout) => match parse_usage_json(&stdout, unix_now()) {
+            Ok(snap) => Ok(snap),
             Err(parse_err) => {
-                // Fall back to older print-mode command before giving up.
                 if let Ok(fallback_out) =
                     run_command(&agy_path, &["-p", "/usage", "--output-format", "json"])
                 {
-                    if let Ok(snap) = parse_usage_json(&fallback_out, Utc::now()) {
+                    if let Ok(snap) = parse_usage_json(&fallback_out, unix_now()) {
                         return Ok(snap);
                     }
                 }
-                return Err(parse_err);
+                Err(parse_err)
             }
         },
         Err(first_err) => {
             if let Ok(fallback_out) =
                 run_command(&agy_path, &["-p", "/usage", "--output-format", "json"])
             {
-                if let Ok(snap) = parse_usage_json(&fallback_out, Utc::now()) {
+                if let Ok(snap) = parse_usage_json(&fallback_out, unix_now()) {
                     return Ok(snap);
                 }
             }
@@ -228,12 +360,12 @@ fn run_command(bin: &PathBuf, args: &[&str]) -> Result<String, UsageError> {
     })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            Some(truncate(&stderr, 160))
-        } else if !stdout.is_empty() {
-            Some(truncate(&stdout, 160))
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            Some(truncate(stderr.trim(), 160))
+        } else if !stdout.trim().is_empty() {
+            Some(truncate(stdout.trim(), 160))
         } else {
             output.status.code().map(|c| format!("exit code {c}"))
         };
@@ -292,7 +424,7 @@ struct RawBucket {
     reset_time: Option<String>,
 }
 
-pub fn parse_usage_json(raw: &str, fetched_at: DateTime<Utc>) -> Result<UsageSnapshot, UsageError> {
+pub fn parse_usage_json(raw: &str, fetched_at_unix: i64) -> Result<UsageSnapshot, UsageError> {
     let env: RawEnvelope = serde_json::from_str(raw.trim()).map_err(|e| UsageError {
         message: "Could not parse agy JSON".to_string(),
         detail: Some(truncate(&e.to_string(), 140)),
@@ -349,17 +481,13 @@ pub fn parse_usage_json(raw: &str, fetched_at: DateTime<Utc>) -> Result<UsageSna
                 }
             };
 
-            let reset_time = b
-                .reset_time
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
+            let reset_unix = b.reset_time.as_deref().and_then(parse_rfc3339_unix);
 
             buckets.push(QuotaBucket {
                 id: id_raw,
                 window,
                 remaining_fraction,
-                reset_time,
+                reset_unix,
             });
         }
 
@@ -381,8 +509,8 @@ pub fn parse_usage_json(raw: &str, fetched_at: DateTime<Utc>) -> Result<UsageSna
 
     Ok(UsageSnapshot {
         groups,
-        fetched_at,
-        source: "agy".to_string(),
+        fetched_at_unix,
+        source: "agy",
     })
 }
 
@@ -453,15 +581,12 @@ mod tests {
             }
         }"#;
 
-        let now = DateTime::parse_from_rfc3339("2026-12-30T16:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = parse_rfc3339_unix("2026-12-30T16:00:00Z").unwrap();
         let snap = parse_usage_json(json, now).expect("should parse");
         assert_eq!(snap.groups.len(), 2);
 
         let gemini = &snap.groups[0];
         assert_eq!(gemini.name, "Gemini Models");
-        // Sorted so 5h always appears before 7d
         assert_eq!(gemini.buckets[0].window, QuotaWindow::FiveHour);
         assert_eq!(gemini.buckets[0].remaining_percent(), 43.0);
         assert_eq!(gemini.buckets[0].used_percent(), 57.0);
@@ -477,6 +602,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_rfc3339_with_fraction_and_offset() {
+        let base = parse_rfc3339_unix("2026-12-30T16:00:00Z").unwrap();
+        let with_offset = parse_rfc3339_unix("2026-12-30T18:00:00.123456+02:00").unwrap();
+        assert_eq!(base, with_offset);
+        assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
+    }
+
+    #[test]
+    fn smart_repaint_interval_scales_with_countdown() {
+        let now = 1_000_000;
+        let b_far = QuotaBucket {
+            id: "w".into(),
+            window: QuotaWindow::Weekly,
+            remaining_fraction: 0.5,
+            reset_unix: Some(now + 7_200),
+        };
+        assert_eq!(b_far.next_change_secs(now), Some(60));
+
+        let b_soon = QuotaBucket {
+            id: "5h".into(),
+            window: QuotaWindow::FiveHour,
+            remaining_fraction: 0.5,
+            reset_unix: Some(now + 125),
+        };
+        assert_eq!(b_soon.next_change_secs(now), Some(1));
+    }
+
+    #[test]
     fn handles_remaining_percent_fallback_and_direct_groups() {
         let json = r#"{
             "groups": [
@@ -488,7 +641,7 @@ mod tests {
                 }
             ]
         }"#;
-        let snap = parse_usage_json(json, Utc::now()).expect("should parse");
+        let snap = parse_usage_json(json, unix_now()).expect("should parse");
         assert_eq!(snap.groups[0].buckets[0].remaining_percent(), 82.5);
         assert_eq!(snap.groups[0].buckets[0].window, QuotaWindow::FiveHour);
     }
@@ -504,7 +657,7 @@ mod tests {
     #[test]
     fn rejects_error_status() {
         let json = r#"{ "status": "ERROR" }"#;
-        let err = parse_usage_json(json, Utc::now()).unwrap_err();
+        let err = parse_usage_json(json, unix_now()).unwrap_err();
         assert!(err.message.contains("ERROR"));
     }
 }

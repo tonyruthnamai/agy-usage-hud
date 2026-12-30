@@ -24,6 +24,7 @@ struct AgyHudApp {
     demo_mode: bool,
     poll_interval: Duration,
     last_poll: Option<Instant>,
+    last_tooltip: String,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
     tray: Option<TrayController>,
@@ -52,6 +53,7 @@ impl AgyHudApp {
             demo_mode,
             poll_interval: Duration::from_secs(DEFAULT_POLL_SECS),
             last_poll: None,
+            last_tooltip: String::new(),
             rx,
             tx,
             tray,
@@ -80,7 +82,7 @@ impl AgyHudApp {
         });
     }
 
-    fn update_tray_tooltip(&self) {
+    fn update_tray_tooltip(&mut self) {
         let Some(tray) = &self.tray else {
             return;
         };
@@ -97,7 +99,11 @@ impl AgyHudApp {
                     format!("{} ({})", g.name, b_str.join(" · "))
                 })
                 .collect();
-            tray.update_tooltip(&parts.join(" | "));
+            let next = parts.join(" | ");
+            if next != self.last_tooltip {
+                tray.update_tooltip(&next);
+                self.last_tooltip = next;
+            }
         }
     }
 
@@ -133,6 +139,33 @@ impl AgyHudApp {
             }
         }
     }
+
+    fn next_repaint_delay(&self) -> Duration {
+        let until_poll = self
+            .last_poll
+            .map(|t| self.poll_interval.saturating_sub(t.elapsed()))
+            .unwrap_or(self.poll_interval);
+
+        if !self.visible {
+            return until_poll.max(Duration::from_secs(1));
+        }
+
+        if self.loading {
+            return Duration::from_millis(500);
+        }
+
+        let countdown_delay = self
+            .snapshot
+            .as_ref()
+            .map(|s| Duration::from_secs(s.next_repaint_secs(usage::unix_now())))
+            .unwrap_or(Duration::from_secs(60));
+
+        if self.demo_mode {
+            countdown_delay
+        } else {
+            countdown_delay.min(until_poll.max(Duration::from_secs(1)))
+        }
+    }
 }
 
 impl eframe::App for AgyHudApp {
@@ -141,10 +174,8 @@ impl eframe::App for AgyHudApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Handle menu bar events first.
         self.handle_tray_actions(ctx);
 
-        // Drain completed background quota fetches.
         while let Ok(WorkerMsg::Result(res)) = self.rx.try_recv() {
             self.loading = false;
             match res {
@@ -159,7 +190,6 @@ impl eframe::App for AgyHudApp {
             }
         }
 
-        // Scheduled background refresh.
         if !self.demo_mode && !self.loading {
             let due = self
                 .last_poll
@@ -192,14 +222,7 @@ impl eframe::App for AgyHudApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        // Very low idle CPU: repaint once per second when visible (for countdown ticks),
-        // or every 10s when hidden to check tray/poll timers.
-        let repaint_delay = if self.visible {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(10)
-        };
-        ctx.request_repaint_after(repaint_delay);
+        ctx.request_repaint_after(self.next_repaint_delay());
     }
 }
 
